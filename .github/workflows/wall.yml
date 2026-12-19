@@ -1,0 +1,85 @@
+name: Reply wall
+on:
+  schedule:
+    - cron: '0 4 * * *'
+    - cron: '55 15 * * *'
+  push:
+    branches: [main]
+    paths: [index.html, wall.py, '.github/workflows/wall.yml']
+  workflow_dispatch:
+    inputs:
+      read_x:
+        description: 'Read X now (up to USD 0.04 estimated, counts as one daily run). Leave off to rebuild for free.'
+        type: boolean
+        default: false
+
+permissions: {}
+concurrency:
+  group: wall-production
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main' && github.repository == 'jackwzr1111-ui/internet-sewer'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+      - name: Verify the standalone build offline
+        run: |
+          python3 wall.py build
+          node -e 'const html=require("fs").readFileSync("public/index.html","utf8"); new Function(html.split("<script>")[1].split("</script>")[0]);'
+      - name: Check configuration
+        id: gate
+        if: (github.event_name == 'schedule' || inputs.read_x) && github.run_attempt == 1 && vars.PAUSE_X != 'true'
+        env:
+          CONFIGURED: ${{ secrets.X_BEARER_TOKEN != '' }}
+        run: |
+          if [ "$CONFIGURED" != true ]; then echo "::error::Missing Actions secret"; exit 1; fi
+          echo "enabled=yes" >> "$GITHUB_OUTPUT"
+      - name: Reserve the slot before any paid request
+        id: budget
+        if: steps.gate.outputs.enabled == 'yes'
+        env:
+          SLOT: ${{ github.event.schedule || 'manual' }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          python3 wall.py reserve
+          if [ -n "$(git status --porcelain -- .github/wall.json)" ]; then
+            git add -- .github/wall.json
+            git commit -q -m 'Reserve a MYT update slot'
+            git push origin HEAD:main
+          fi
+      - name: Read public replies once
+        if: steps.budget.outputs.ready == 'yes'
+        env:
+          X_BEARER_TOKEN: ${{ secrets.X_BEARER_TOKEN }}
+        run: python3 wall.py sync
+      - name: Persist only the public wall and cursor
+        if: steps.budget.outputs.ready == 'yes'
+        run: |
+          git add -- .github/wall.json
+          git commit -q -m 'Update verified public replies'
+          git push origin HEAD:main
+          python3 wall.py build
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: public
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - name: Publish static wall
+        id: publish
+        uses: actions/deploy-pages@v4
